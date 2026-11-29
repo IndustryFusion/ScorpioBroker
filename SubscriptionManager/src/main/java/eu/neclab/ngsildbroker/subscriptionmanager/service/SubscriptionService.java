@@ -152,6 +152,14 @@ public class SubscriptionService implements CSourceHandler, BaseRequestHandler {
 	private WebClient webClient;
 
 	private Map<String, MqttClient> host2MqttClient = new ConcurrentHashMap<>();
+	// One connect per endpoint at a time, which all notifications to it wait for; after a failed connect, none
+	// until the backoff has passed (IndustryFusion/ScorpioBroker#24). Before, every notification during a pending
+	// or after a failed connect logged in again: a broker refusing logins under load got more of them.
+	private final Map<String, Uni<MqttClient>> host2MqttConnect = new ConcurrentHashMap<>();
+	private final Map<String, Long> host2MqttRetryAt = new ConcurrentHashMap<>();
+	private final Map<String, Integer> host2MqttFailures = new ConcurrentHashMap<>();
+	public static final long MQTT_BACKOFF_FIRST_MS = 1000;
+	public static final long MQTT_BACKOFF_MAX_MS = 60000;
 	private SyncService subscriptionSyncService = null;
 
 	private final Object tableLock = new Object();
@@ -1247,51 +1255,7 @@ public class SubscriptionService implements CSourceHandler, BaseRequestHandler {
 					switch (notificationParam.getEndPoint().getUri().getScheme()) {
 						case "mqtt", "mqtts" -> {
 							try {
-								toSend = getMqttClient(notificationParam).onItem().transformToUni(client -> {
-									int qos = SubscriptionTools.getMqttQos(notificationParam);
-									try {
-										return client
-												.publish(
-														notificationParam.getEndPoint().getUri().getPath().substring(1),
-														Buffer.buffer(
-																SubscriptionTools.getMqttPayload(notificationParam,
-																		notification)),
-														MqttQoS.valueOf(qos), false, false)
-												.onItem().transformToUni(t -> {
-													if (t == 0) {
-														// TODO what the fuck is the result here
-													}
-													long now = System.currentTimeMillis();
-													potentialSub.getSubscription().getNotification()
-															.setLastSuccessfulNotification(now);
-													potentialSub.getSubscription().getNotification()
-															.setLastNotification(now);
-													return subDAO.updateNotificationSuccess(potentialSub.getTenant(),
-															potentialSub.getId(),
-															SerializationTools.notifiedAt_formatter.format(LocalDateTime
-																	.ofInstant(Instant.ofEpochMilli(now),
-																			ZoneId.of("Z"))));
-												}).onFailure().recoverWithUni(e -> {
-													logger.error(
-															"failed to send notification for subscription "
-																	+ potentialSub,
-															e);
-													long now = System.currentTimeMillis();
-													potentialSub.getSubscription().getNotification()
-															.setLastFailedNotification(now);
-													potentialSub.getSubscription().getNotification()
-															.setLastNotification(now);
-													return subDAO.updateNotificationFailure(potentialSub.getTenant(),
-															potentialSub.getId(),
-															SerializationTools.notifiedAt_formatter.format(LocalDateTime
-																	.ofInstant(Instant.ofEpochMilli(now),
-																			ZoneId.of("Z"))));
-												});
-									} catch (Exception e) {
-										logger.error("failed to send notification for subscription " + potentialSub, e);
-										return Uni.createFrom().voidItem();
-									}
-								});
+								toSend = notifyOverMqtt(potentialSub, notificationParam, notification);
 							} catch (Exception e) {
 								logger.error("failed to send notification for subscription " + potentialSub, e);
 								return Uni.createFrom().voidItem();
@@ -1414,64 +1378,126 @@ public class SubscriptionService implements CSourceHandler, BaseRequestHandler {
 	private Uni<MqttClient> getMqttClient(NotificationParam notificationParam) {
 		URI host = notificationParam.getEndPoint().getUri();
 		String hostString = host.getUserInfo() + host.getHost() + host.getPort();
-		MqttClient client;
-
-		if (!host2MqttClient.containsKey(hostString)) {
-			MqttClientOptions options = new MqttClientOptions();
-			if (host.getUserInfo() != null) {
-				String[] usrPass = host.getUserInfo().split(":");
-				options.setUsername(usrPass[0]).setPassword(usrPass[1]);
-			}
-			if (host.getScheme().equals(AppConstants.PROTOCOL_MQTTS)) {
-				options.setSsl(true);
-			}
-			// receiverInfo is optional (CIM 009 5.2.15): without one no key, cert or trust-all
-			Map<String, Collection<String>> recieverInfo = notificationParam.getEndPoint().getReceiverInfoMap();
-			if (recieverInfo == null) {
-				recieverInfo = Map.of();
-			}
-			PemKeyCertOptions certOptions = null;
-			if (recieverInfo.containsKey(AppConstants.SSL_KEY)) {
-				certOptions = new PemKeyCertOptions();
-				Collection<String> keys = recieverInfo.get(AppConstants.SSL_KEY);
-				for (String key : keys) {
-					certOptions.addKeyValue(io.vertx.core.buffer.Buffer.buffer(key));
-				}
-			}
-
-			if (recieverInfo.containsKey(AppConstants.SSL_CERT)) {
-				if (certOptions == null) {
-					certOptions = new PemKeyCertOptions();
-				}
-				Collection<String> certs = recieverInfo.get(AppConstants.SSL_CERT);
-				for (String cert : certs) {
-					certOptions.addCertValue(io.vertx.core.buffer.Buffer.buffer(cert));
-				}
-			}
-			if (recieverInfo.containsKey(AppConstants.SSL_TRUST_ALL)) {
-				if (recieverInfo.get(AppConstants.SSL_TRUST_ALL).iterator().next().equals("true")) {
-					options.setTrustAll(true);
-				}
-			}
-			if (certOptions != null) {
-				options.setPemKeyCertOptions(certOptions);
-			}
-
-			client = MqttClient.create(vertx, options);
+		MqttClient cached = host2MqttClient.get(hostString);
+		if (cached != null && cached.isConnected()) {
+			return Uni.createFrom().item(cached);
+		}
+		Long retryAt = host2MqttRetryAt.get(hostString);
+		if (retryAt != null && System.currentTimeMillis() < retryAt) {
+			return Uni.createFrom().failure(new IllegalStateException("MQTT connect to " + host.getHost() + ":"
+					+ host.getPort() + " failed; no new attempt before " + Instant.ofEpochMilli(retryAt)));
+		}
+		return host2MqttConnect.computeIfAbsent(hostString, key -> {
+			MqttClient client = cached != null ? cached : createMqttClient(notificationParam, host);
 			return client.connect(host.getPort(), host.getHost()).onItem().transform(t -> {
-				host2MqttClient.put(hostString, client);
+				host2MqttClient.put(key, client);
+				host2MqttFailures.remove(key);
+				host2MqttRetryAt.remove(key);
+				host2MqttConnect.remove(key);
 				return client;
-			});
-		} else {
-			client = host2MqttClient.get(hostString);
-			if (client.isConnected()) {
-				return Uni.createFrom().item(client);
-			} else {
-				return client.connect(host.getPort(), host.getHost()).onItem().transform(t -> {
-					return client;
-				});
+			}).onFailure().invoke(e -> {
+				int failures = host2MqttFailures.merge(key, 1, Integer::sum);
+				long backoff = Math.min(MQTT_BACKOFF_MAX_MS,
+						MQTT_BACKOFF_FIRST_MS << Math.min(failures - 1, 16));
+				host2MqttRetryAt.put(key, System.currentTimeMillis() + backoff);
+				host2MqttConnect.remove(key);
+				logger.warn("MQTT connect to " + host.getHost() + ":" + host.getPort() + " failed (" + failures
+						+ " in a row), next attempt in " + backoff + " ms: " + e.getMessage());
+			}).memoize().indefinitely();
+		});
+	}
+
+	/**
+	 * Publishes a notification over MQTT and records its outcome on the subscription. A failed connect, also one
+	 * not tried during its backoff (#24), is a failed notification as a failed publish is: its
+	 * lastFailedNotification and the failure count are updated, never dropped.
+	 */
+	Uni<Void> notifyOverMqtt(SubscriptionRequest potentialSub, NotificationParam notificationParam,
+			Map<String, Object> notification) {
+		return getMqttClient(notificationParam).onItem().transformToUni(client -> {
+			int qos = SubscriptionTools.getMqttQos(notificationParam);
+			try {
+				return client
+						.publish(
+								notificationParam.getEndPoint().getUri().getPath().substring(1),
+								Buffer.buffer(
+										SubscriptionTools.getMqttPayload(notificationParam,
+												notification)),
+								MqttQoS.valueOf(qos), false, false)
+						.onItem().transformToUni(t -> {
+							if (t == 0) {
+								// TODO what the fuck is the result here
+							}
+							long now = System.currentTimeMillis();
+							potentialSub.getSubscription().getNotification()
+									.setLastSuccessfulNotification(now);
+							potentialSub.getSubscription().getNotification()
+									.setLastNotification(now);
+							return subDAO.updateNotificationSuccess(potentialSub.getTenant(),
+									potentialSub.getId(),
+									SerializationTools.notifiedAt_formatter.format(LocalDateTime
+											.ofInstant(Instant.ofEpochMilli(now),
+													ZoneId.of("Z"))));
+						});
+			} catch (Exception e) {
+				logger.error("failed to send notification for subscription " + potentialSub, e);
+				return Uni.createFrom().voidItem();
+			}
+		}).onFailure().recoverWithUni(e -> recordMqttNotificationFailure(potentialSub, e));
+	}
+
+	Uni<Void> recordMqttNotificationFailure(SubscriptionRequest potentialSub, Throwable e) {
+		logger.error("failed to send notification for subscription " + potentialSub, e);
+		long now = System.currentTimeMillis();
+		potentialSub.getSubscription().getNotification().setLastFailedNotification(now);
+		potentialSub.getSubscription().getNotification().setLastNotification(now);
+		return subDAO.updateNotificationFailure(potentialSub.getTenant(), potentialSub.getId(),
+				SerializationTools.notifiedAt_formatter
+						.format(LocalDateTime.ofInstant(Instant.ofEpochMilli(now), ZoneId.of("Z"))));
+	}
+
+	private MqttClient createMqttClient(NotificationParam notificationParam, URI host) {
+		MqttClientOptions options = new MqttClientOptions();
+		if (host.getUserInfo() != null) {
+			String[] usrPass = host.getUserInfo().split(":");
+			options.setUsername(usrPass[0]).setPassword(usrPass[1]);
+		}
+		if (host.getScheme().equals(AppConstants.PROTOCOL_MQTTS)) {
+			options.setSsl(true);
+		}
+		// receiverInfo is optional (CIM 009 5.2.15): without one no key, cert or trust-all
+		Map<String, Collection<String>> recieverInfo = notificationParam.getEndPoint().getReceiverInfoMap();
+		if (recieverInfo == null) {
+			recieverInfo = Map.of();
+		}
+		PemKeyCertOptions certOptions = null;
+		if (recieverInfo.containsKey(AppConstants.SSL_KEY)) {
+			certOptions = new PemKeyCertOptions();
+			Collection<String> keys = recieverInfo.get(AppConstants.SSL_KEY);
+			for (String key : keys) {
+				certOptions.addKeyValue(io.vertx.core.buffer.Buffer.buffer(key));
 			}
 		}
+
+		if (recieverInfo.containsKey(AppConstants.SSL_CERT)) {
+			if (certOptions == null) {
+				certOptions = new PemKeyCertOptions();
+			}
+			Collection<String> certs = recieverInfo.get(AppConstants.SSL_CERT);
+			for (String cert : certs) {
+				certOptions.addCertValue(io.vertx.core.buffer.Buffer.buffer(cert));
+			}
+		}
+		if (recieverInfo.containsKey(AppConstants.SSL_TRUST_ALL)) {
+			if (recieverInfo.get(AppConstants.SSL_TRUST_ALL).iterator().next().equals("true")) {
+				options.setTrustAll(true);
+			}
+		}
+		if (certOptions != null) {
+			options.setPemKeyCertOptions(certOptions);
+		}
+
+		return MqttClient.create(vertx, options);
 	}
 
 	private boolean shouldFire(Set<String> keys, SubscriptionRequest subscription) {

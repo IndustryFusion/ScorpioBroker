@@ -16,10 +16,15 @@
 package eu.neclab.ngsildbroker.allinone;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 
@@ -27,6 +32,7 @@ import io.smallrye.config.EnvConfigSource;
 import io.smallrye.config.PropertiesConfigSource;
 import io.smallrye.config.SmallRyeConfig;
 import io.smallrye.config.SmallRyeConfigBuilder;
+import io.smallrye.config.SysPropConfigSource;
 
 /**
  * The all-in-one runner takes its settings from the variables the platform's chart sets
@@ -35,7 +41,7 @@ import io.smallrye.config.SmallRyeConfigBuilder;
 public class PlatformConfigurationTest {
 
 	/** The variables of helm/charts/scorpio/templates/scorpio-aaio.yaml with the chart's values */
-	private static Map<String, String> chart() {
+	static Map<String, String> chart() {
 		Map<String, String> env = new HashMap<>();
 		env.put("CLIENT_ID", "scorpio");
 		env.put("REALM", "iff");
@@ -56,12 +62,14 @@ public class PlatformConfigurationTest {
 		return env;
 	}
 
-	private static SmallRyeConfig config(Map<String, String> env) throws IOException {
+	static SmallRyeConfig config(Map<String, String> env) throws IOException {
 		ClassLoader cl = PlatformConfigurationTest.class.getClassLoader();
 		return new SmallRyeConfigBuilder().addDefaultInterceptors()
 				.withSources(new PropertiesConfigSource(cl.getResource("application.properties"), 250))
 				.withSources(new PropertiesConfigSource(cl.getResource("application-kafka.properties"), 260))
-				.withSources(new EnvConfigSource(env, 300)).build();
+				.withSources(new EnvConfigSource(env, 300))
+				// the system properties, as Quarkus has them (user.home)
+				.withSources(new SysPropConfigSource()).build();
 	}
 
 	@Test
@@ -71,7 +79,13 @@ public class PlatformConfigurationTest {
 				c.getValue("quarkus.datasource.jdbc.url", String.class));
 		assertEquals("postgresql://acid-test:5432/ngb?sslmode=require",
 				c.getValue("quarkus.datasource.reactive.url", String.class));
+		// require, the default: encrypted, the certificate not checked, as before (#18)
 		assertEquals("true", c.getValue("quarkus.datasource.reactive.trust-all", String.class));
+		assertEquals("NONE", c.getValue("quarkus.datasource.reactive.hostname-verification-algorithm", String.class));
+		assertEquals(false, c.getValue("quarkus.datasource.reactive.trust-certificate-pem", Boolean.class));
+		// without POSTGRES_SSLROOTCERT the CA is where libpq and JDBC look for it by default
+		assertEquals(System.getProperty("user.home") + "/.postgresql/root.crt",
+				c.getValue("quarkus.datasource.jdbc.additional-jdbc-properties.sslrootcert", String.class));
 		assertEquals("ngb", c.getValue("quarkus.datasource.username", String.class));
 		assertEquals("secret", c.getValue("quarkus.datasource.password", String.class));
 		assertEquals("my-cluster-kafka-brokers:9092", c.getValue("kafka.bootstrap.servers", String.class));
@@ -99,6 +113,82 @@ public class PlatformConfigurationTest {
 				c.getValue("quarkus.datasource.reactive.url", String.class));
 		env.put("POSTGRES_USERNAME", "owner2");
 		assertEquals("owner2", config(env).getValue("quarkus.datasource.username", String.class));
+	}
+
+	/**
+	 * POSTGRES_SSLMODE means on the reactive pool what it means for JDBC (#18): verify-ca checks the certificate
+	 * against the CA in POSTGRES_SSLROOTCERT, verify-full its host name too; the modes without verification
+	 * keep trust-all
+	 */
+	@Test
+	public void sslModesOfTheReactivePool() throws IOException {
+		Map<String, String> env = chart();
+		env.put("POSTGRES_SSLROOTCERT", "/etc/postgres-ca/ca.pem");
+		for (String mode : new String[] { "disable", "allow", "prefer", "require" }) {
+			env.put("POSTGRES_SSLMODE", mode);
+			SmallRyeConfig c = config(env);
+			assertEquals(true, c.getValue("quarkus.datasource.reactive.trust-all", Boolean.class), mode);
+			assertEquals("NONE", c.getValue("quarkus.datasource.reactive.hostname-verification-algorithm",
+					String.class), mode);
+			assertEquals(false, c.getValue("quarkus.datasource.reactive.trust-certificate-pem", Boolean.class), mode);
+			// Quarkus applies PEM trust certificates whenever some are given, also with trust-certificate-pem off:
+			// then it would read a CA these modes do not use, and stop without one
+			assertEquals(false, c.getOptionalValues("quarkus.datasource.reactive.trust-certificate-pem.certs",
+					String.class).isPresent(), mode);
+		}
+		for (String mode : new String[] { "verify-ca", "verify-full" }) {
+			env.put("POSTGRES_SSLMODE", mode);
+			SmallRyeConfig c = config(env);
+			assertEquals(false, c.getValue("quarkus.datasource.reactive.trust-all", Boolean.class), mode);
+			assertEquals(mode.equals("verify-full") ? "HTTPS" : "NONE",
+					c.getValue("quarkus.datasource.reactive.hostname-verification-algorithm", String.class), mode);
+			assertEquals(true, c.getValue("quarkus.datasource.reactive.trust-certificate-pem", Boolean.class), mode);
+			assertEquals(List.of("/etc/postgres-ca/ca.pem"),
+					c.getValues("quarkus.datasource.reactive.trust-certificate-pem.certs", String.class), mode);
+			assertEquals("/etc/postgres-ca/ca.pem",
+					c.getValue("quarkus.datasource.jdbc.additional-jdbc-properties.sslrootcert", String.class), mode);
+		}
+	}
+
+	/** Optional properties of Quarkus, for which the empty string means absent */
+	private static final Set<String> OPTIONAL = Set.of("quarkus.datasource.reactive.trust-certificate-pem.certs");
+
+	/**
+	 * No Quarkus property resolves to the empty string unless Quarkus reads it as an optional value: a required one
+	 * stops it at the start ("SRCFG00040 ... defined as the empty String"), which a lookup in a test reads as absent.
+	 * With the chart's variables, and with every TLS mode
+	 */
+	@Test
+	public void noQuarkusPropertyIsEmpty() throws IOException {
+		Map<String, String> env = chart();
+		for (String mode : new String[] { null, "disable", "require", "verify-ca", "verify-full" }) {
+			if (mode != null) {
+				env.put("POSTGRES_SSLMODE", mode);
+			}
+			SmallRyeConfig c = config(env);
+			for (String name : c.getPropertyNames()) {
+				if (!name.startsWith("quarkus.") || OPTIONAL.contains(name)) {
+					continue;
+				}
+				String value;
+				try {
+					value = c.getConfigValue(name).getValue();
+				} catch (NoSuchElementException e) {
+					continue; // an expression without a value: a property this mode does not set
+				}
+				assertNotEquals("", value, name + " with POSTGRES_SSLMODE=" + mode);
+			}
+		}
+	}
+
+	/** A mode the broker does not know stops it at the start, instead of connecting without the checks it asks for */
+	@Test
+	public void unknownSslMode() throws IOException {
+		Map<String, String> env = chart();
+		env.put("POSTGRES_SSLMODE", "verify-everything");
+		SmallRyeConfig c = config(env);
+		assertThrows(NoSuchElementException.class,
+				() -> c.getValue("quarkus.datasource.reactive.trust-all", Boolean.class));
 	}
 
 	/**

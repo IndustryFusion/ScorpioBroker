@@ -51,6 +51,7 @@ import eu.neclab.ngsildbroker.commons.tools.EntityTools;
 import eu.neclab.ngsildbroker.commons.tools.HttpUtils;
 import eu.neclab.ngsildbroker.commons.tools.MicroServiceUtils;
 import eu.neclab.ngsildbroker.commons.tools.SerializationTools;
+import eu.neclab.ngsildbroker.commons.tools.NotificationLimits;
 import eu.neclab.ngsildbroker.commons.tools.SubscriptionTools;
 
 import eu.neclab.ngsildbroker.registry.subscriptionmanager.messaging.SyncService;
@@ -63,6 +64,8 @@ import io.smallrye.mutiny.tuples.Tuple2;
 import io.vertx.core.json.JsonObject;
 import io.vertx.mutiny.core.Vertx;
 import io.vertx.mutiny.core.buffer.Buffer;
+import io.vertx.ext.web.client.WebClientOptions;
+import io.vertx.mqtt.MqttClientOptions;
 import io.vertx.mutiny.ext.web.client.WebClient;
 import io.vertx.mutiny.mqtt.MqttClient;
 import io.vertx.mutiny.sqlclient.Row;
@@ -98,6 +101,24 @@ public class RegistrySubscriptionService implements CSourceHandler {
 
 	private WebClient webClient;
 
+	/** The time limits of notification connections (NotificationLimits), as of entity subscriptions */
+	@ConfigProperty(name = "scorpio.notification.connect-timeout", defaultValue = "2s")
+	Duration notificationConnectTimeout = Duration.ofSeconds(2);
+
+	@ConfigProperty(name = "scorpio.notification.timeout", defaultValue = "5s")
+	Duration notificationTimeout = Duration.ofSeconds(5);
+
+	@ConfigProperty(name = "scorpio.notification.first-pause", defaultValue = "10s")
+	Duration notificationFirstPause = Duration.ofSeconds(10);
+
+	@ConfigProperty(name = "scorpio.notification.longest-pause", defaultValue = "5m")
+	Duration notificationLongestPause = Duration.ofMinutes(5);
+
+	private WebClient notificationClient;
+
+	private NotificationLimits notificationLimits = new NotificationLimits(notificationTimeout, notificationFirstPause,
+			notificationLongestPause);
+
 	private Map<String, MqttClient> host2MqttClient = Maps.newHashMap();
 
 	private SyncService subscriptionSyncService;
@@ -115,6 +136,10 @@ public class RegistrySubscriptionService implements CSourceHandler {
 	@PostConstruct
 	void startup() {
 		this.webClient = WebClient.create(vertx);
+		this.notificationClient = WebClient.create(vertx,
+				new WebClientOptions().setConnectTimeout((int) notificationConnectTimeout.toMillis()));
+		this.notificationLimits = new NotificationLimits(notificationTimeout, notificationFirstPause,
+				notificationLongestPause);
 		ALL_TYPES_SUB = NGSIConstants.NGSI_LD_DEFAULT_PREFIX + allTypeSubType;
 		regDAO.loadSubscriptions().onItem().transformToUni(subs -> {
 			List<Uni<Tuple2<Tuple2<String, Map<String, Object>>, Context>>> unis = Lists.newArrayList();
@@ -368,7 +393,8 @@ public class RegistrySubscriptionService implements CSourceHandler {
 							case "mqtt":
 							case "mqtts":
 								try {
-									toSend = getMqttClient(notificationParam).onItem().transformToUni(client -> {
+									toSend = notificationLimits.once(notificationParam.getEndPoint().getUri(),
+											getMqttClient(notificationParam).onItem().transformToUni(client -> {
 										int qos = SubscriptionTools.getMqttQos(notificationParam);
 										try {
 											return client
@@ -415,7 +441,7 @@ public class RegistrySubscriptionService implements CSourceHandler {
 													e);
 											return Uni.createFrom().voidItem();
 										}
-									});
+									}));
 								} catch (Exception e) {
 									logger.error("failed to send notification for subscription " + potentialSub, e);
 									return Uni.createFrom().voidItem();
@@ -427,12 +453,14 @@ public class RegistrySubscriptionService implements CSourceHandler {
 									toSend = ldService
 											.compact(notification, null, potentialSub.getContext(), HttpUtils.opts, -1)
 											.onItem().transformToUni(noti -> {
-												return webClient
-														.post(notificationParam.getEndPoint().getUri().toString())
-														.putHeaders(SubscriptionTools.getHeaders(notificationParam,
-																potentialSub.getSubscription().getOtherHead()))
-														.sendJsonObject(new JsonObject(noti)).onFailure().retry()
-														.atMost(3)
+												return notificationLimits.withRetries(
+														notificationParam.getEndPoint().getUri(),
+														notificationClient
+																.post(notificationParam.getEndPoint().getUri().toString())
+																.timeout(notificationTimeout.toMillis())
+																.putHeaders(SubscriptionTools.getHeaders(notificationParam,
+																		potentialSub.getSubscription().getOtherHead()))
+																.sendJsonObject(new JsonObject(noti)))
 														.onItem().transformToUni(result -> {
 															int statusCode = result.statusCode();
 															long now = System.currentTimeMillis();
@@ -510,7 +538,9 @@ public class RegistrySubscriptionService implements CSourceHandler {
 		String hostString = host.getHost() + host.getPort();
 		MqttClient client;
 		if (!host2MqttClient.containsKey(hostString)) {
-			client = MqttClient.create(vertx);
+			MqttClientOptions options = new MqttClientOptions();
+			options.setConnectTimeout((int) notificationConnectTimeout.toMillis());
+			client = MqttClient.create(vertx, options);
 			return client.connect(host.getPort(), host.getHost()).onItem().transform(t -> {
 				host2MqttClient.put(hostString, client);
 				return client;

@@ -61,6 +61,7 @@ import eu.neclab.ngsildbroker.commons.interfaces.BaseRequestHandler;
 import eu.neclab.ngsildbroker.commons.interfaces.CSourceHandler;
 import eu.neclab.ngsildbroker.commons.tools.MicroServiceUtils;
 import eu.neclab.ngsildbroker.commons.tools.SerializationTools;
+import eu.neclab.ngsildbroker.commons.tools.NotificationLimits;
 import eu.neclab.ngsildbroker.commons.tools.SubscriptionTools;
 import eu.neclab.ngsildbroker.subscriptionmanager.messaging.SyncService;
 import eu.neclab.ngsildbroker.subscriptionmanager.repository.SubscriptionInfoDAO;
@@ -74,6 +75,7 @@ import io.vertx.core.http.impl.headers.HeadersMultiMap;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.core.net.PemKeyCertOptions;
+import io.vertx.ext.web.client.WebClientOptions;
 import io.vertx.mqtt.MqttClientOptions;
 import io.vertx.mutiny.core.Vertx;
 import io.vertx.mutiny.core.buffer.Buffer;
@@ -128,6 +130,24 @@ public class SubscriptionService implements CSourceHandler, BaseRequestHandler {
 
 	@ConfigProperty(name = "scorpio.alltypesub.type")
 	private String allTypeSubType;
+
+	/** The time limits of notification connections (NotificationLimits); the defaults hold without configuration */
+	@ConfigProperty(name = "scorpio.notification.connect-timeout", defaultValue = "2s")
+	Duration notificationConnectTimeout = Duration.ofSeconds(2);
+
+	@ConfigProperty(name = "scorpio.notification.timeout", defaultValue = "5s")
+	Duration notificationTimeout = Duration.ofSeconds(5);
+
+	@ConfigProperty(name = "scorpio.notification.first-pause", defaultValue = "10s")
+	Duration notificationFirstPause = Duration.ofSeconds(10);
+
+	@ConfigProperty(name = "scorpio.notification.longest-pause", defaultValue = "5m")
+	Duration notificationLongestPause = Duration.ofMinutes(5);
+
+	private WebClient notificationClient;
+
+	private NotificationLimits notificationLimits = new NotificationLimits(notificationTimeout, notificationFirstPause,
+			notificationLongestPause);
 
 	@ConfigProperty(name = "scorpio.querymanager.url")
 	private String queryServiceUrl;
@@ -380,6 +400,10 @@ public class SubscriptionService implements CSourceHandler, BaseRequestHandler {
 	@PostConstruct
 	void startup() {
 		this.webClient = WebClient.create(vertx);
+		this.notificationClient = WebClient.create(vertx,
+				new WebClientOptions().setConnectTimeout((int) notificationConnectTimeout.toMillis()));
+		this.notificationLimits = new NotificationLimits(notificationTimeout, notificationFirstPause,
+				notificationLongestPause);
 		ALL_TYPES_SUB = NGSIConstants.NGSI_LD_DEFAULT_PREFIX + allTypeSubType;
 		Uni<Void> loadSubs = subDAO.loadSubscriptions().onItem().transformToUni(subs -> {
 			List<Uni<Tuple4<String, Map<String, Object>, String, Context>>> unis = Lists.newArrayList();
@@ -1263,11 +1287,13 @@ public class SubscriptionService implements CSourceHandler, BaseRequestHandler {
 						}
 						case "http", "https" -> {
 							try {
-								toSend = webClient.postAbs(notificationParam.getEndPoint().getUri().toString())
-										.putHeaders(SubscriptionTools.getHeaders(notificationParam,
-												potentialSub.getSubscription().getOtherHead()))
-										.sendBuffer(Buffer.buffer(JsonUtils.toPrettyString(notification))).onFailure()
-										.retry().atMost(3).onItem().transformToUni(result -> {
+								toSend = notificationLimits.withRetries(notificationParam.getEndPoint().getUri(),
+										notificationClient.postAbs(notificationParam.getEndPoint().getUri().toString())
+												.timeout(notificationTimeout.toMillis())
+												.putHeaders(SubscriptionTools.getHeaders(notificationParam,
+														potentialSub.getSubscription().getOtherHead()))
+												.sendBuffer(Buffer.buffer(JsonUtils.toPrettyString(notification))))
+										.onItem().transformToUni(result -> {
 											int statusCode = result.statusCode();
 											long now = System.currentTimeMillis();
 											if (statusCode >= 200 && statusCode < 300) {
@@ -1389,7 +1415,10 @@ public class SubscriptionService implements CSourceHandler, BaseRequestHandler {
 		}
 		return host2MqttConnect.computeIfAbsent(hostString, key -> {
 			MqttClient client = cached != null ? cached : createMqttClient(notificationParam, host);
-			return client.connect(host.getPort(), host.getHost()).onItem().transform(t -> {
+			return client.connect(host.getPort(), host.getHost()).ifNoItem().after(notificationTimeout).fail()
+					.onFailure(NotificationLimits::isTimeLimit).invoke(() -> client.disconnect().subscribe()
+							.with(t -> {}, e -> logger.debug("closing an MQTT client that reached its time limit", e)))
+					.onItem().transform(t -> {
 				host2MqttClient.put(key, client);
 				host2MqttFailures.remove(key);
 				host2MqttRetryAt.remove(key);
@@ -1414,7 +1443,7 @@ public class SubscriptionService implements CSourceHandler, BaseRequestHandler {
 	 */
 	Uni<Void> notifyOverMqtt(SubscriptionRequest potentialSub, NotificationParam notificationParam,
 			Map<String, Object> notification) {
-		return getMqttClient(notificationParam).onItem().transformToUni(client -> {
+		Uni<Void> publish = getMqttClient(notificationParam).onItem().transformToUni(client -> {
 			int qos = SubscriptionTools.getMqttQos(notificationParam);
 			try {
 				return client
@@ -1443,7 +1472,9 @@ public class SubscriptionService implements CSourceHandler, BaseRequestHandler {
 				logger.error("failed to send notification for subscription " + potentialSub, e);
 				return Uni.createFrom().voidItem();
 			}
-		}).onFailure().recoverWithUni(e -> recordMqttNotificationFailure(potentialSub, e));
+		});
+		return notificationLimits.once(notificationParam.getEndPoint().getUri(), publish).onFailure()
+				.recoverWithUni(e -> recordMqttNotificationFailure(potentialSub, e));
 	}
 
 	Uni<Void> recordMqttNotificationFailure(SubscriptionRequest potentialSub, Throwable e) {
@@ -1458,6 +1489,7 @@ public class SubscriptionService implements CSourceHandler, BaseRequestHandler {
 
 	private MqttClient createMqttClient(NotificationParam notificationParam, URI host) {
 		MqttClientOptions options = new MqttClientOptions();
+		options.setConnectTimeout((int) notificationConnectTimeout.toMillis());
 		if (host.getUserInfo() != null) {
 			String[] usrPass = host.getUserInfo().split(":");
 			options.setUsername(usrPass[0]).setPassword(usrPass[1]);

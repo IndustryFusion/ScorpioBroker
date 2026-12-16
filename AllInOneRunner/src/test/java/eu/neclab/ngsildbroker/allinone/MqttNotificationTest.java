@@ -40,6 +40,7 @@ import com.google.common.collect.ArrayListMultimap;
 import eu.neclab.ngsildbroker.commons.constants.NGSIConstants;
 import eu.neclab.ngsildbroker.commons.datatypes.EndPoint;
 import eu.neclab.ngsildbroker.commons.datatypes.NotificationParam;
+import eu.neclab.ngsildbroker.commons.tools.NotificationLimits;
 import eu.neclab.ngsildbroker.commons.tools.SubscriptionTools;
 import eu.neclab.ngsildbroker.subscriptionmanager.service.SubscriptionService;
 import eu.neclab.ngsildbroker.subscriptionmanager.repository.SubscriptionInfoDAO;
@@ -77,6 +78,9 @@ public class MqttNotificationTest {
 	/** The logins the server got, and whether it refuses them, as a broker with an exhausted auth budget does */
 	private final AtomicInteger logins = new AtomicInteger();
 	private volatile boolean refuse;
+	/** Whether the server takes connections but answers no login, and how many of those were closed again */
+	private volatile boolean silent;
+	private final AtomicInteger closed = new AtomicInteger();
 
 	@BeforeEach
 	public void startServer() throws Exception {
@@ -84,6 +88,10 @@ public class MqttNotificationTest {
 		server = MqttServer.create(vertx.getDelegate(), new MqttServerOptions().setHost("127.0.0.1").setPort(0));
 		server.endpointHandler(endpoint -> {
 			logins.incrementAndGet();
+			if (silent) {
+				endpoint.closeHandler(v -> closed.incrementAndGet());
+				return;
+			}
 			if (refuse) {
 				endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_NOT_AUTHORIZED);
 				return;
@@ -300,6 +308,44 @@ public class MqttNotificationTest {
 		notifyOverMqtt(service, request);
 		assertEquals("success:urn:ngsi-ld:Subscription:refused", notificationUpdates.get(2));
 		assertNotNull(received.poll(WAIT.toSeconds(), TimeUnit.SECONDS));
+	}
+
+	/**
+	 * A notification to a server that answers no login ends at its time limit and is recorded as failed; its
+	 * connection is closed, and the endpoint gets no new login until the pause has passed
+	 */
+	@Test
+	public void timeLimitOfAnMqttNotification() throws Exception {
+		silent = true;
+		SubscriptionService service = serviceWithDao();
+		set(service, "notificationTimeout", Duration.ofMillis(500));
+		set(service, "notificationLimits",
+				new NotificationLimits(Duration.ofMillis(500), Duration.ofMillis(1500), Duration.ofMinutes(5)));
+		SubscriptionRequest request = subscription("urn:ngsi-ld:Subscription:limit", notificationParam(null));
+		long start = System.currentTimeMillis();
+		for (int i = 0; i < 5; i++) {
+			notifyOverMqtt(service, request);
+		}
+		long took = System.currentTimeMillis() - start;
+		assertTrue(took >= 500 && took < 1500, "five notifications took " + took + " ms");
+		assertEquals(1, logins.get());
+		assertEquals(java.util.Collections.nCopies(5, "failure:urn:ngsi-ld:Subscription:limit"), notificationUpdates);
+		for (int i = 0; i < 50 && closed.get() == 0; i++) {
+			Thread.sleep(100);
+		}
+		assertEquals(1, closed.get(), "the connection that reached its limit is closed");
+
+		silent = false;
+		Thread.sleep(1600);
+		notifyOverMqtt(service, request);
+		assertEquals("success:urn:ngsi-ld:Subscription:limit", notificationUpdates.get(5));
+		assertNotNull(received.poll(WAIT.toSeconds(), TimeUnit.SECONDS));
+	}
+
+	private static void set(SubscriptionService service, String name, Object value) throws Exception {
+		Field field = SubscriptionService.class.getDeclaredField(name);
+		field.setAccessible(true);
+		field.set(service, value);
 	}
 
 	/**
